@@ -3,9 +3,10 @@
 # @Author  : zhoujun
 import copy
 from .DB_loss import DBLoss
+from .kalman_loss import IntegratedKalmanLoss
 
 __all__ = ['build_loss']
-support_loss = ['DBLoss']
+support_loss = ['DBLoss', 'IntegratedKalmanLoss']
 
 def build_loss(config):
     copy_config = copy.deepcopy(config)

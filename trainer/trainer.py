@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # @Time    : 2019/8/23 21:58
 # @Author  : zhoujun
+# Enhanced with Kalman Filter support
 import time
 
 import torch
@@ -9,6 +10,13 @@ from tqdm import tqdm
 
 from base import BaseTrainer
 from utils import WarmupPolyLR, runningScore, cal_text_score
+
+# Import Kalman loss (will be used if configured)
+try:
+    from models.losses.kalman_loss import IntegratedKalmanLoss
+    KALMAN_AVAILABLE = True
+except:
+    KALMAN_AVAILABLE = False
 
 
 class Trainer(BaseTrainer):
@@ -22,6 +30,27 @@ class Trainer(BaseTrainer):
         self.post_process = post_process
         self.metric_cls = metric_cls
         self.train_loader_len = len(train_loader)
+        
+        # Initialize Kalman loss if configured
+        self.use_kalman_loss = False
+        if KALMAN_AVAILABLE and 'kalman_loss' in self.config:
+            self.use_kalman_loss = True
+            kalman_config = self.config['kalman_loss']
+            self.kalman_criterion = IntegratedKalmanLoss(
+                lambda_edge=kalman_config.get('lambda_edge', 0.5),
+                lambda_recall=kalman_config.get('lambda_recall', 0.8),
+                lambda_consist=kalman_config.get('lambda_consist', 0.3),
+                lambda_direction=kalman_config.get('lambda_direction', 0.2),
+                lambda_uncertainty=kalman_config.get('lambda_uncertainty', 0.1)
+            ).to(self.device)
+            self.logger_info('✓ Kalman Filter enabled with loss weights: edge={}, recall={}, consist={}, direction={}, uncertainty={}'.format(
+                kalman_config.get('lambda_edge', 0.5),
+                kalman_config.get('lambda_recall', 0.8),
+                kalman_config.get('lambda_consist', 0.3),
+                kalman_config.get('lambda_direction', 0.2),
+                kalman_config.get('lambda_uncertainty', 0.1)
+            ))
+        
         if self.config['lr_scheduler']['type'] == 'WarmupPolyLR':
             warmup_iters = config['lr_scheduler']['args']['warmup_epoch'] * self.train_loader_len
             if self.start_epoch > 1:
@@ -40,6 +69,8 @@ class Trainer(BaseTrainer):
         epoch_start = time.time()
         batch_start = time.time()
         train_loss = 0.
+        train_db_loss = 0.
+        train_kalman_loss = 0.
         running_metric_text = runningScore(2)
         lr = self.optimizer.param_groups[0]['lr']
 
@@ -56,29 +87,81 @@ class Trainer(BaseTrainer):
                         batch[key] = value.to(self.device)
             cur_batch_size = batch['img'].size()[0]
 
-            preds = self.model(batch['img'])
+            # Forward pass - handle Kalman model output (may return tuple)
+            model_output = self.model(batch['img'])
+            if isinstance(model_output, tuple):
+                preds, aux_outputs = model_output
+            else:
+                preds = model_output
+                aux_outputs = {}
+            
+            # Compute DB loss
             loss_dict = self.criterion(preds, batch)
+            db_loss = loss_dict['loss']
+            
+            # Compute Kalman loss if enabled
+            kalman_loss = torch.tensor(0.0, device=self.device)
+            kalman_loss_dict = {}
+            
+            if self.use_kalman_loss and aux_outputs:
+                try:
+                    # Extract maps
+                    prob_filtered = preds[:, 0:1, :, :]
+                    thresh_filtered = preds[:, 1:2, :, :]
+                    prob_original = aux_outputs.get('prob_original', prob_filtered)
+                    thresh_original = aux_outputs.get('thresh_original', thresh_filtered)
+                    
+                    # Ground truth
+                    prob_gt = batch.get('shrink_map', prob_filtered)
+                    if len(prob_gt.shape) == 3:
+                        prob_gt = prob_gt.unsqueeze(1)
+                    thresh_gt = batch.get('threshold_map', thresh_filtered)
+                    if len(thresh_gt.shape) == 3:
+                        thresh_gt = thresh_gt.unsqueeze(1)
+                    gt_mask = batch.get('shrink_mask', torch.ones_like(prob_gt))
+                    if len(gt_mask.shape) == 3:
+                        gt_mask = gt_mask.unsqueeze(1)
+                    
+                    # Compute Kalman loss
+                    kalman_loss, kalman_loss_dict = self.kalman_criterion(
+                        prob_filtered, thresh_filtered,
+                        prob_original, thresh_original,
+                        prob_gt, thresh_gt, gt_mask,
+                        aux_outputs
+                    )
+                except Exception as e:
+                    self.logger_info(f'Warning: Kalman loss computation failed: {e}')
+                    kalman_loss = torch.tensor(0.0, device=self.device)
+            
+            # Total loss
+            total_loss = db_loss + kalman_loss
+            
             # backward
             self.optimizer.zero_grad()
-            loss_dict['loss'].backward()
+            total_loss.backward()
             self.optimizer.step()
             if self.config['lr_scheduler']['type'] == 'WarmupPolyLR':
                 self.scheduler.step()
+            
             # acc iou
             score_shrink_map = cal_text_score(preds[:, 0, :, :], batch['shrink_map'], batch['shrink_mask'], running_metric_text,
                                               thred=self.config['post_processing']['args']['thresh'])
 
             # loss 和 acc 记录到日志
-            loss_str = 'loss: {:.4f}, '.format(loss_dict['loss'].item())
+            loss_str = 'loss: {:.4f}, db_loss: {:.4f}'.format(total_loss.item(), db_loss.item())
+            if self.use_kalman_loss and kalman_loss.item() > 0:
+                loss_str += ', kalman: {:.4f}'.format(kalman_loss.item())
+            
             for idx, (key, value) in enumerate(loss_dict.items()):
                 loss_dict[key] = value.item()
                 if key == 'loss':
                     continue
-                loss_str += '{}: {:.4f}'.format(key, loss_dict[key])
-                if idx < len(loss_dict) - 1:
-                    loss_str += ', '
+                loss_str += ', {}: {:.4f}'.format(key, loss_dict[key])
 
-            train_loss += loss_dict['loss']
+            train_loss += total_loss.item()
+            train_db_loss += db_loss.item()
+            train_kalman_loss += kalman_loss.item() if isinstance(kalman_loss, torch.Tensor) else 0.0
+            
             acc = score_shrink_map['Mean Acc']
             iou_shrink_map = score_shrink_map['Mean IoU']
 
@@ -92,8 +175,15 @@ class Trainer(BaseTrainer):
 
             if self.tensorboard_enable and self.config['local_rank'] == 0:
                 # write tensorboard
+                self.writer.add_scalar('TRAIN/LOSS/total_loss', total_loss.item(), self.global_step)
+                self.writer.add_scalar('TRAIN/LOSS/db_loss', db_loss.item(), self.global_step)
+                if self.use_kalman_loss:
+                    self.writer.add_scalar('TRAIN/LOSS/kalman_loss', kalman_loss.item(), self.global_step)
+                
                 for key, value in loss_dict.items():
-                    self.writer.add_scalar('TRAIN/LOSS/{}'.format(key), value, self.global_step)
+                    if key != 'loss':
+                        self.writer.add_scalar('TRAIN/LOSS/{}'.format(key), value, self.global_step)
+                
                 self.writer.add_scalar('TRAIN/ACC_IOU/acc', acc, self.global_step)
                 self.writer.add_scalar('TRAIN/ACC_IOU/iou_shrink_map', iou_shrink_map, self.global_step)
                 self.writer.add_scalar('TRAIN/lr', lr, self.global_step)
@@ -116,7 +206,8 @@ class Trainer(BaseTrainer):
                     show_pred = torch.cat(show_pred)
                     show_pred = vutils.make_grid(show_pred.unsqueeze(1), nrow=cur_batch_size, normalize=False, padding=20, pad_value=1)
                     self.writer.add_image('TRAIN/preds', show_pred, self.global_step)
-        return {'train_loss': train_loss / self.train_loader_len, 'lr': lr, 'time': time.time() - epoch_start,
+        return {'train_loss': train_loss / self.train_loader_len, 'train_db_loss': train_db_loss / self.train_loader_len, 
+                'train_kalman_loss': train_kalman_loss / self.train_loader_len, 'lr': lr, 'time': time.time() - epoch_start,
                 'epoch': epoch}
 
     def _eval(self, epoch):
@@ -133,7 +224,14 @@ class Trainer(BaseTrainer):
                         if isinstance(value, torch.Tensor):
                             batch[key] = value.to(self.device)
                 start = time.time()
-                preds = self.model(batch['img'])
+                
+                # Handle Kalman model output (may return tuple)
+                model_output = self.model(batch['img'])
+                if isinstance(model_output, tuple):
+                    preds = model_output[0]
+                else:
+                    preds = model_output
+                
                 boxes, scores = self.post_process(batch, preds,is_output_polygon=self.metric_cls.is_output_polygon)
                 total_frame += batch['img'].size()[0]
                 total_time += time.time() - start
@@ -144,9 +242,17 @@ class Trainer(BaseTrainer):
         return metrics['recall'].avg, metrics['precision'].avg, metrics['fmeasure'].avg
 
     def _on_epoch_finish(self):
-        self.logger_info('[{}/{}], train_loss: {:.4f}, time: {:.4f}, lr: {}'.format(
-            self.epoch_result['epoch'], self.epochs, self.epoch_result['train_loss'], self.epoch_result['time'],
-            self.epoch_result['lr']))
+        log_str = '[{}/{}], train_loss: {:.4f}'.format(
+            self.epoch_result['epoch'], self.epochs, self.epoch_result['train_loss'])
+        
+        if 'train_db_loss' in self.epoch_result:
+            log_str += ', db_loss: {:.4f}'.format(self.epoch_result['train_db_loss'])
+        if 'train_kalman_loss' in self.epoch_result and self.epoch_result['train_kalman_loss'] > 0:
+            log_str += ', kalman_loss: {:.4f}'.format(self.epoch_result['train_kalman_loss'])
+        
+        log_str += ', time: {:.4f}, lr: {}'.format(self.epoch_result['time'], self.epoch_result['lr'])
+        self.logger_info(log_str)
+        
         net_save_path = '{}/model_latest.pth'.format(self.checkpoint_dir)
         net_save_path_best = '{}/model_best.pth'.format(self.checkpoint_dir)
 

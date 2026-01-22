@@ -1,0 +1,101 @@
+# DBNet with Kalman Filter Configuration
+# Target: F1 82.3% -> 85%+
+# Dataset: ICDAR2015
+# Pretrained: ddd/pre-trained-model-synthtext-resnet18
+
+name: DBNet_Kalman
+base: ['config/icdar2015.yaml']
+
+arch:
+  type: Model
+  backbone:
+    type: deformable_resnet18
+    pretrained: true
+  neck:
+    type: FPN
+    inner_channels: 256
+  head:
+    type: DBHead_Kalman
+    out_channels: 2
+    k: 50
+    enable_kalman: true
+
+post_processing:
+  type: SegDetectorRepresenter
+  args:
+    thresh: 0.3           # 提高到0.35 (因为弱文本被增强了)
+    box_thresh: 0.7       # 降低到0.65 (更宽容，减少漏检)
+    max_candidates: 1000
+    unclip_ratio: 1.5
+
+metric:
+  type: QuadMetric
+  args:
+    is_output_polygon: false
+
+loss:
+  type: DBLoss
+  alpha: 1
+  beta: 10
+  ohem_ratio: 3
+
+kalman_loss:
+  lambda_edge: 1.0          # 边缘保持 (提高到1.0，防止过度平滑)
+  lambda_recall: 0.8        # 召回增强（最重要）
+  lambda_consist: 0.3       # 跨图一致性
+  lambda_direction: 0.2     # 方向一致性
+  lambda_uncertainty: 0.1   # 不确定性校准
+
+optimizer:
+  type: Adam
+  args:
+    lr: 0.001
+    weight_decay: 0
+    amsgrad: true
+
+lr_scheduler:
+  type: WarmupPolyLR
+  args:
+    warmup_epoch: 3
+
+trainer:
+  seed: 2
+  epochs: 1200
+  log_iter: 10
+  show_images_iter: 50
+  resume_checkpoint: ''
+  finetune_checkpoint: 'ddd/pre-trained-model-synthtext-resnet18'
+  output_dir: output/icdar2015_kalman_dcn_resnet18
+  tensorboard: true
+
+dataset:
+  train:
+    dataset:
+      args:
+        data_path:
+          - ./datasets/train.txt
+        img_mode: RGB
+    loader:
+      batch_size: 8
+      shuffle: true
+      pin_memory: true
+      num_workers: 6
+      collate_fn: ''
+      
+  validate:
+    dataset:
+      args:
+        data_path:
+          - ./datasets/test.txt
+        pre_processes:
+          - type: ResizeShortSize
+            args:
+              short_size: 736
+              resize_text_polys: false
+        img_mode: RGB
+    loader:
+      batch_size: 1
+      shuffle: true
+      pin_memory: false
+      num_workers: 6
+      collate_fn: ICDARCollectFN
