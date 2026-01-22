@@ -68,11 +68,16 @@ if __name__ == '__main__':
     # project = 'DBNet.pytorch'  # 工作项目根目录
     # sys.path.append(os.getcwd().split(project)[0] + project)
 
-    from utils import parse_config
+    # Import parse_config directly
+    import sys
+    sys.path.insert(0, str(__dir__.parent.parent))
+    from utils.util import parse_config
+    import yaml
 
     args = init_args()
     assert os.path.exists(args.config_file)
-    config = anyconfig.load(open(args.config_file, 'rb'))
+    with open(args.config_file, 'r', encoding='utf-8') as f:
+        config = yaml.safe_load(f)
     if 'base' in config:
         config = parse_config(config)
     main(config)

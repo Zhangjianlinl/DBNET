@@ -36,7 +36,9 @@ class BaseTrainer:
         self.epochs = self.config['trainer']['epochs']
         self.log_iter = self.config['trainer']['log_iter']
         if config['local_rank'] == 0:
-            anyconfig.dump(config, os.path.join(self.save_dir, 'config.yaml'))
+            import yaml
+            with open(os.path.join(self.save_dir, 'config.yaml'), 'w', encoding='utf-8') as f:
+                yaml.dump(config, f, default_flow_style=False, allow_unicode=True)
             self.logger = setup_logger(os.path.join(self.save_dir, 'train.log'))
             self.logger_info(pformat(self.config))
 
@@ -159,13 +161,25 @@ class BaseTrainer:
         """
         self.logger_info("Loading checkpoint: {} ...".format(checkpoint_path))
         checkpoint = torch.load(checkpoint_path, map_location=torch.device('cpu'))
-        self.model.load_state_dict(checkpoint['state_dict'], strict=resume)
-        if resume:
-            self.global_step = checkpoint['global_step']
-            self.start_epoch = checkpoint['epoch']
-            self.config['lr_scheduler']['args']['last_epoch'] = self.start_epoch
+        
+        # Handle different checkpoint formats
+        if isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
+            state_dict = checkpoint['state_dict']
+        else:
+            # Direct state_dict (OrderedDict)
+            state_dict = checkpoint
+        
+        self.model.load_state_dict(state_dict, strict=resume)
+        
+        if resume and isinstance(checkpoint, dict):
+            if 'global_step' in checkpoint:
+                self.global_step = checkpoint['global_step']
+            if 'epoch' in checkpoint:
+                self.start_epoch = checkpoint['epoch']
+                self.config['lr_scheduler']['args']['last_epoch'] = self.start_epoch
             # self.scheduler.load_state_dict(checkpoint['scheduler'])
-            self.optimizer.load_state_dict(checkpoint['optimizer'])
+            if 'optimizer' in checkpoint:
+                self.optimizer.load_state_dict(checkpoint['optimizer'])
             if 'metrics' in checkpoint:
                 self.metrics = checkpoint['metrics']
             if self.with_cuda:

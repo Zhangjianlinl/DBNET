@@ -43,7 +43,7 @@ class Trainer(BaseTrainer):
                 lambda_direction=kalman_config.get('lambda_direction', 0.2),
                 lambda_uncertainty=kalman_config.get('lambda_uncertainty', 0.1)
             ).to(self.device)
-            self.logger_info('✓ Kalman Filter enabled with loss weights: edge={}, recall={}, consist={}, direction={}, uncertainty={}'.format(
+            self.logger_info('Kalman Filter enabled with loss weights: edge={}, recall={}, consist={}, direction={}, uncertainty={}'.format(
                 kalman_config.get('lambda_edge', 0.5),
                 kalman_config.get('lambda_recall', 0.8),
                 kalman_config.get('lambda_consist', 0.3),

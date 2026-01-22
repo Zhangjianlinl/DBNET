@@ -12,16 +12,24 @@ class NonLocalBlock(nn.Module):
     """
     Non-local attention for global context extraction
     Used in probability field reconstruction
+    Memory-efficient version with downsampling
     """
-    def __init__(self, in_channels, reduction=8):
+    def __init__(self, in_channels, reduction=8, downsample_ratio=4):
         super().__init__()
         self.in_channels = in_channels
         self.inter_channels = max(in_channels // reduction, 1)
+        self.downsample_ratio = downsample_ratio
         
         # Theta, Phi, G pathways
         self.theta = nn.Conv2d(in_channels, self.inter_channels, 1)
         self.phi = nn.Conv2d(in_channels, self.inter_channels, 1)
         self.g = nn.Conv2d(in_channels, self.inter_channels, 1)
+        
+        # Downsampling for memory efficiency
+        if downsample_ratio > 1:
+            self.downsample = nn.MaxPool2d(downsample_ratio)
+        else:
+            self.downsample = None
         
         # Output projection
         self.W = nn.Sequential(
@@ -36,24 +44,36 @@ class NonLocalBlock(nn.Module):
     def forward(self, x):
         batch_size, C, H, W = x.size()
         
-        # Theta path: [B, C', H, W] -> [B, C', HW] -> [B, HW, C']
-        theta_x = self.theta(x).view(batch_size, self.inter_channels, -1).permute(0, 2, 1)
+        # Downsample for memory efficiency
+        if self.downsample is not None:
+            x_down = self.downsample(x)
+            _, _, H_down, W_down = x_down.size()
+        else:
+            x_down = x
+            H_down, W_down = H, W
         
-        # Phi path: [B, C', H, W] -> [B, C', HW]
-        phi_x = self.phi(x).view(batch_size, self.inter_channels, -1)
+        # Theta path: [B, C', H_down, W_down] -> [B, C', N] -> [B, N, C']
+        theta_x = self.theta(x_down).view(batch_size, self.inter_channels, -1).permute(0, 2, 1)
         
-        # Attention map: [B, HW, HW]
+        # Phi path: [B, C', H_down, W_down] -> [B, C', N]
+        phi_x = self.phi(x_down).view(batch_size, self.inter_channels, -1)
+        
+        # Attention map: [B, N, N] - much smaller now
         attention = torch.matmul(theta_x, phi_x)
         attention = F.softmax(attention, dim=-1)
         
-        # G path: [B, C', H, W] -> [B, C', HW]
-        g_x = self.g(x).view(batch_size, self.inter_channels, -1)
+        # G path: [B, C', H_down, W_down] -> [B, C', N]
+        g_x = self.g(x_down).view(batch_size, self.inter_channels, -1)
         
-        # Apply attention: [B, C', HW]
+        # Apply attention: [B, C', N]
         y = torch.matmul(g_x, attention.permute(0, 2, 1))
         
-        # Reshape: [B, C', HW] -> [B, C', H, W]
-        y = y.view(batch_size, self.inter_channels, H, W)
+        # Reshape: [B, C', N] -> [B, C', H_down, W_down]
+        y = y.view(batch_size, self.inter_channels, H_down, W_down)
+        
+        # Upsample back to original size if needed
+        if self.downsample is not None:
+            y = F.interpolate(y, size=(H, W), mode='bilinear', align_corners=False)
         
         # Output projection and residual
         y = self.W(y)
@@ -529,7 +549,8 @@ class FrequencyDomainFilter(nn.Module):
         # Inverse FFT
         x_filtered = torch.fft.irfft2(x_freq_filtered, s=(H, W), norm='ortho')
         
-        return x_filtered.real
+        # irfft2 already returns real values
+        return x_filtered
 
 
 class MultiScalePyramidFilter(nn.Module):

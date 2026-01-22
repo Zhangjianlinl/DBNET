@@ -30,9 +30,22 @@ class Model(nn.Module):
         _, _, H, W = x.size()
         backbone_out = self.backbone(x)
         neck_out = self.neck(backbone_out)
-        y = self.head(neck_out)
+        head_out = self.head(neck_out)
+        
+        # Handle tuple output from Kalman head (output, aux_outputs)
+        if isinstance(head_out, tuple):
+            y, aux_outputs = head_out
+        else:
+            y = head_out
+            aux_outputs = None
+        
         y = F.interpolate(y, size=(H, W), mode='bilinear', align_corners=True)
-        return y
+        
+        # Return tuple if aux_outputs exist (training with Kalman)
+        if aux_outputs is not None:
+            return y, aux_outputs
+        else:
+            return y
 
 
 if __name__ == '__main__':

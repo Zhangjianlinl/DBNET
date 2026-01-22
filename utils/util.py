@@ -174,17 +174,31 @@ def get_datalist(train_data_path):
     return train_data
 
 
+def deep_merge(base_dict, update_dict):
+    """Deep merge two dictionaries"""
+    for key, value in update_dict.items():
+        if key in base_dict:
+            if isinstance(base_dict[key], dict) and isinstance(value, dict):
+                deep_merge(base_dict[key], value)
+            else:
+                base_dict[key] = value
+        else:
+            base_dict[key] = value
+    return base_dict
+
+
 def parse_config(config: dict) -> dict:
-    import anyconfig
+    import yaml
     base_file_list = config.pop('base')
     base_config = {}
     for base_file in base_file_list:
-        tmp_config = anyconfig.load(open(base_file, 'rb'))
+        with open(base_file, 'r', encoding='utf-8') as f:
+            tmp_config = yaml.safe_load(f)
         if 'base' in tmp_config:
             tmp_config = parse_config(tmp_config)
-        anyconfig.merge(tmp_config, base_config)
-        base_config = tmp_config
-    anyconfig.merge(base_config, config)
+        base_config = deep_merge(base_config, tmp_config)
+    # Merge final config
+    base_config = deep_merge(base_config, config)
     return base_config
 
 
