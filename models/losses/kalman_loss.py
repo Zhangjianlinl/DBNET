@@ -1,305 +1,144 @@
 # -*- coding: utf-8 -*-
-# Custom Loss Functions for Kalman Filter Module
+# Kalman Filter Loss for DBNet
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-class EdgePreservationLoss(nn.Module):
+class KalmanFilterLoss(nn.Module):
     """
-    L_edge: Preserve edge sharpness after filtering
-    ||∇(filtered_map) - ∇(gt_map)||²
-    """
-    def __init__(self):
-        super().__init__()
-        
-        # Sobel operators for gradient computation
-        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32)
-        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32)
-        
-        self.register_buffer('sobel_x', sobel_x.view(1, 1, 3, 3))
-        self.register_buffer('sobel_y', sobel_y.view(1, 1, 3, 3))
-        
-    def compute_gradient(self, x):
-        """Compute gradient magnitude"""
-        grad_x = F.conv2d(x, self.sobel_x, padding=1)
-        grad_y = F.conv2d(x, self.sobel_y, padding=1)
-        gradient = torch.sqrt(grad_x ** 2 + grad_y ** 2 + 1e-8)
-        return gradient
+    边缘感知卡尔曼滤波的辅助损失函数
     
-    def forward(self, filtered_map, gt_map, gt_mask):
-        """
-        Args:
-            filtered_map: [B, 1, H, W] - filtered probability map
-            gt_map: [B, 1, H, W] - ground truth probability map
-            gt_mask: [B, 1, H, W] - text region mask
-        """
-        # Compute gradients
-        grad_filtered = self.compute_gradient(filtered_map)
-        grad_gt = self.compute_gradient(gt_map)
-        
-        # Create edge mask (8-pixel boundary around text)
-        kernel = torch.ones(1, 1, 17, 17, device=gt_mask.device) / 289.0
-        dilated_mask = F.conv2d(gt_mask, kernel, padding=8)
-        edge_mask = (dilated_mask > 0.1).float() * (dilated_mask < 0.9).float()
-        
-        # Compute loss only at edges
-        loss = ((grad_filtered - grad_gt) ** 2) * edge_mask
-        loss = loss.sum() / (edge_mask.sum() + 1e-8)
-        
-        return loss
-
-
-class RecallEnhancementLoss(nn.Module):
+    主要目标：
+    1. 平滑性约束：滤波后的图应该比原图更平滑（在非边缘区域）
+    2. 保真度约束：不能过度偏离原始观测
+    3. 边缘保持约束：在边缘区域保持锐度
+    4. 一致性约束：prob和thresh应该保持合理关系
     """
-    L_recall: Encourage higher probability values in weak text regions
-    max(0, threshold - filtered_prob) in GT text regions
-    """
-    def __init__(self, target_threshold=0.7):
+    def __init__(self, lambda_smooth=0.3, lambda_fidelity=0.5, lambda_edge=0.4, lambda_consistency=0.2):
         super().__init__()
-        self.target_threshold = target_threshold
+        self.lambda_smooth = lambda_smooth
+        self.lambda_fidelity = lambda_fidelity
+        self.lambda_edge = lambda_edge  # 新增：边缘保持权重
+        self.lambda_consistency = lambda_consistency
         
-    def forward(self, filtered_map, original_map, gt_mask):
+    def smoothness_loss(self, x, edge_map):
         """
-        Args:
-            filtered_map: [B, 1, H, W] - filtered probability map
-            original_map: [B, 1, H, W] - original probability map
-            gt_mask: [B, 1, H, W] - text region mask
+        平滑性损失：鼓励空间平滑（在非边缘区域）
+        使用总变差(Total Variation)，但在边缘处权重降低
         """
-        # Identify weak text regions (original prob < 0.6)
-        weak_text_mask = ((original_map < 0.6) & (gt_mask > 0.5)).float()
+        # 水平方向梯度
+        diff_h = torch.abs(x[:, :, 1:, :] - x[:, :, :-1, :])
+        # 垂直方向梯度
+        diff_v = torch.abs(x[:, :, :, 1:] - x[:, :, :, :-1])
         
-        # Penalize if filtered prob is still below threshold
-        loss = F.relu(self.target_threshold - filtered_map) * weak_text_mask
-        loss = loss.sum() / (weak_text_mask.sum() + 1e-8)
+        # 在非边缘区域鼓励平滑
+        edge_h = edge_map[:, :, 1:, :]
+        edge_v = edge_map[:, :, :, 1:]
         
+        # 边缘处权重降低，非边缘处权重高
+        weight_h = 1 - edge_h
+        weight_v = 1 - edge_v
+        
+        loss = (diff_h * weight_h).mean() + (diff_v * weight_v).mean()
         return loss
-
-
-class ConsistencyLoss(nn.Module):
-    """
-    L_consist: Cross-map consistency between probability and threshold
-    ||(P' - P_gt) + (T' - T_gt)||²
-    """
-    def __init__(self):
-        super().__init__()
-        
-    def forward(self, prob_filtered, prob_gt, thresh_filtered, thresh_gt):
-        """
-        Args:
-            prob_filtered: [B, 1, H, W]
-            prob_gt: [B, 1, H, W]
-            thresh_filtered: [B, 1, H, W]
-            thresh_gt: [B, 1, H, W]
-        """
-        prob_error = prob_filtered - prob_gt
-        thresh_error = thresh_filtered - thresh_gt
-        
-        # Errors should be complementary (opposite signs)
-        consistency_error = prob_error + thresh_error
-        loss = (consistency_error ** 2).mean()
-        
-        return loss
-
-
-class DirectionConsistencyLoss(nn.Module):
-    """
-    L_direction: Ensure predicted text direction matches GT
-    ||predicted_direction - gt_direction||²
-    """
-    def __init__(self):
-        super().__init__()
-        
-    def forward(self, pred_direction, gt_mask):
-        """
-        Args:
-            pred_direction: [B, 2, H, W] - predicted direction [cos, sin]
-            gt_mask: [B, 1, H, W] - text region mask
-        
-        Note: GT direction is computed from text mask gradient
-        """
-        # Compute GT direction from mask gradient
-        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], 
-                               dtype=torch.float32, device=gt_mask.device).view(1, 1, 3, 3)
-        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], 
-                               dtype=torch.float32, device=gt_mask.device).view(1, 1, 3, 3)
-        
-        grad_x = F.conv2d(gt_mask, sobel_x, padding=1)
-        grad_y = F.conv2d(gt_mask, sobel_y, padding=1)
-        
-        # GT direction (perpendicular to gradient)
-        gt_direction = torch.cat([-grad_y, grad_x], dim=1)
-        gt_direction = F.normalize(gt_direction, p=2, dim=1)
-        
-        # Compute loss only in text regions
-        direction_error = ((pred_direction - gt_direction) ** 2).sum(dim=1, keepdim=True)
-        loss = (direction_error * gt_mask).sum() / (gt_mask.sum() + 1e-8)
-        
-        return loss
-
-
-class UncertaintyCalibrationLoss(nn.Module):
-    """
-    L_uncertainty: Calibrate predicted uncertainty with actual error
-    KL(predicted_uncertainty || true_uncertainty)
-    """
-    def __init__(self):
-        super().__init__()
-        
-    def forward(self, predicted_uncertainty, filtered_map, gt_map):
-        """
-        Args:
-            predicted_uncertainty: [B, 1, H, W]
-            filtered_map: [B, 1, H, W]
-            gt_map: [B, 1, H, W]
-        """
-        # Compute true uncertainty as prediction error
-        true_error = torch.abs(filtered_map - gt_map)
-        true_uncertainty = true_error / (true_error.max() + 1e-8)
-        
-        # KL divergence
-        eps = 1e-8
-        pred_u = torch.clamp(predicted_uncertainty, eps, 1 - eps)
-        true_u = torch.clamp(true_uncertainty, eps, 1 - eps)
-        
-        kl_loss = true_u * torch.log(true_u / pred_u) + \
-                  (1 - true_u) * torch.log((1 - true_u) / (1 - pred_u))
-        
-        loss = kl_loss.mean()
-        
-        return loss
-
-
-class IntegratedKalmanLoss(nn.Module):
-    """
-    Integrated loss function for Kalman Filter Module
     
-    Total Loss = L_db + λ1·L_edge + λ2·L_recall + λ3·L_consist + 
-                 λ4·L_direction + λ5·L_uncertainty
-    """
-    def __init__(self, 
-                 lambda_edge=0.5,
-                 lambda_recall=0.8,
-                 lambda_consist=0.3,
-                 lambda_direction=0.2,
-                 lambda_uncertainty=0.1):
-        super().__init__()
+    def edge_preservation_loss(self, x_filtered, x_original, edge_map):
+        """
+        边缘保持损失：在边缘区域，滤波后应该接近原图
+        """
+        # 在边缘区域，滤波后的值应该接近原始值
+        edge_diff = torch.abs(x_filtered - x_original) * edge_map
+        return edge_diff.mean()
+    
+    def fidelity_loss(self, x_filtered, x_original):
+        """
+        保真度损失：不能过度偏离原始观测
+        """
+        return F.mse_loss(x_filtered, x_original)
+    
+    def consistency_loss(self, prob_map, thresh_map):
+        """
+        一致性损失：在文本区域，prob应该高于thresh
+        """
+        # 在高概率区域(prob > 0.5)，prob应该明显高于thresh
+        text_mask = (prob_map > 0.5).float()
+        diff = prob_map - thresh_map
         
-        self.lambda_edge = lambda_edge
-        self.lambda_recall = lambda_recall
-        self.lambda_consist = lambda_consist
-        self.lambda_direction = lambda_direction
-        self.lambda_uncertainty = lambda_uncertainty
+        # 在文本区域，鼓励 prob > thresh
+        consistency = torch.relu(0.2 - diff) * text_mask
         
-        # Individual loss modules
-        self.edge_loss = EdgePreservationLoss()
-        self.recall_loss = RecallEnhancementLoss(target_threshold=0.7)
-        self.consistency_loss = ConsistencyLoss()
-        self.direction_loss = DirectionConsistencyLoss()
-        self.uncertainty_loss = UncertaintyCalibrationLoss()
-        
-    def forward(self, 
-                prob_filtered, 
-                thresh_filtered, 
-                prob_original, 
-                thresh_original,
-                prob_gt, 
-                thresh_gt, 
-                gt_mask,
-                aux_outputs):
+        return consistency.mean()
+    
+    def forward(self, prob_filtered, thresh_filtered, prob_original, thresh_original, aux_outputs=None):
         """
         Args:
-            prob_filtered: [B, 1, H, W] - filtered probability map
-            thresh_filtered: [B, 1, H, W] - filtered threshold map
-            prob_original: [B, 1, H, W] - original probability map
-            thresh_original: [B, 1, H, W] - original threshold map
-            prob_gt: [B, 1, H, W] - ground truth probability map
-            thresh_gt: [B, 1, H, W] - ground truth threshold map
-            gt_mask: [B, 1, H, W] - text region mask
-            aux_outputs: dict - auxiliary outputs from Kalman module
-        
+            prob_filtered: 滤波后的概率图
+            thresh_filtered: 滤波后的阈值图
+            prob_original: 原始概率图
+            thresh_original: 原始阈值图
+            aux_outputs: 辅助输出（包含边缘图）
         Returns:
-            total_loss: scalar
-            loss_dict: dict of individual losses
+            loss: 总损失
+            loss_dict: 各项损失的字典
         """
-        loss_dict = {}
+        # 获取边缘图
+        prob_edge_map = aux_outputs.get('prob_edge_map', torch.zeros_like(prob_filtered)) if aux_outputs else torch.zeros_like(prob_filtered)
+        thresh_edge_map = aux_outputs.get('thresh_edge_map', torch.zeros_like(thresh_filtered)) if aux_outputs else torch.zeros_like(thresh_filtered)
         
-        # L_edge: Edge preservation
-        loss_edge = self.edge_loss(prob_filtered, prob_gt, gt_mask)
-        loss_dict['loss_edge'] = loss_edge
+        # 1. 平滑性损失（在非边缘区域）
+        smooth_loss_prob = self.smoothness_loss(prob_filtered, prob_edge_map)
+        smooth_loss_thresh = self.smoothness_loss(thresh_filtered, thresh_edge_map)
+        smooth_loss = (smooth_loss_prob + smooth_loss_thresh) / 2
         
-        # L_recall: Recall enhancement
-        loss_recall = self.recall_loss(prob_filtered, prob_original, gt_mask)
-        loss_dict['loss_recall'] = loss_recall
+        # 2. 保真度损失
+        fidelity_loss_prob = self.fidelity_loss(prob_filtered, prob_original)
+        fidelity_loss_thresh = self.fidelity_loss(thresh_filtered, thresh_original)
+        fidelity_loss = (fidelity_loss_prob + fidelity_loss_thresh) / 2
         
-        # L_consist: Cross-map consistency
-        loss_consist = self.consistency_loss(prob_filtered, prob_gt, 
-                                            thresh_filtered, thresh_gt)
-        loss_dict['loss_consist'] = loss_consist
+        # 3. 边缘保持损失（新增）
+        edge_loss_prob = self.edge_preservation_loss(prob_filtered, prob_original, prob_edge_map)
+        edge_loss_thresh = self.edge_preservation_loss(thresh_filtered, thresh_original, thresh_edge_map)
+        edge_loss = (edge_loss_prob + edge_loss_thresh) / 2
         
-        # L_direction: Direction consistency
-        if 'direction' in aux_outputs:
-            loss_direction = self.direction_loss(aux_outputs['direction'], gt_mask)
-            loss_dict['loss_direction'] = loss_direction
-        else:
-            loss_direction = torch.tensor(0.0, device=prob_filtered.device)
-            loss_dict['loss_direction'] = loss_direction
+        # 4. 一致性损失
+        consistency_loss = self.consistency_loss(prob_filtered, thresh_filtered)
         
-        # L_uncertainty: Uncertainty calibration
-        if 'uncertainty' in aux_outputs:
-            loss_uncertainty = self.uncertainty_loss(aux_outputs['uncertainty'], 
-                                                    prob_filtered, prob_gt)
-            loss_dict['loss_uncertainty'] = loss_uncertainty
-        else:
-            loss_uncertainty = torch.tensor(0.0, device=prob_filtered.device)
-            loss_dict['loss_uncertainty'] = loss_uncertainty
+        # 总损失
+        total_loss = (self.lambda_smooth * smooth_loss + 
+                     self.lambda_fidelity * fidelity_loss + 
+                     self.lambda_edge * edge_loss +
+                     self.lambda_consistency * consistency_loss)
         
-        # Total Kalman loss (excluding L_db which is computed separately)
-        total_kalman_loss = (
-            self.lambda_edge * loss_edge +
-            self.lambda_recall * loss_recall +
-            self.lambda_consist * loss_consist +
-            self.lambda_direction * loss_direction +
-            self.lambda_uncertainty * loss_uncertainty
-        )
+        loss_dict = {
+            'kalman_loss': total_loss,
+            'kalman_smooth': smooth_loss,
+            'kalman_fidelity': fidelity_loss,
+            'kalman_edge': edge_loss,  # 新增
+            'kalman_consistency': consistency_loss
+        }
         
-        loss_dict['total_kalman_loss'] = total_kalman_loss
-        
-        return total_kalman_loss, loss_dict
+        return total_loss, loss_dict
+
+
+# 为了兼容性，保留旧的类名
+IntegratedKalmanLoss = KalmanFilterLoss
 
 
 if __name__ == '__main__':
-    # Test loss functions
+    # 测试
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     
-    # Create test data
-    B, H, W = 2, 256, 256
-    prob_filtered = torch.rand(B, 1, H, W).to(device)
-    thresh_filtered = torch.rand(B, 1, H, W).to(device)
-    prob_original = torch.rand(B, 1, H, W).to(device)
-    thresh_original = torch.rand(B, 1, H, W).to(device)
-    prob_gt = torch.rand(B, 1, H, W).to(device)
-    thresh_gt = torch.rand(B, 1, H, W).to(device)
-    gt_mask = (torch.rand(B, 1, H, W) > 0.5).float().to(device)
+    prob_filtered = torch.rand(2, 1, 256, 256).to(device)
+    thresh_filtered = torch.rand(2, 1, 256, 256).to(device)
+    prob_original = torch.rand(2, 1, 256, 256).to(device)
+    thresh_original = torch.rand(2, 1, 256, 256).to(device)
     
-    aux_outputs = {
-        'direction': torch.randn(B, 2, H, W).to(device),
-        'uncertainty': torch.rand(B, 1, H, W).to(device)
-    }
+    criterion = KalmanFilterLoss().to(device)
+    loss, loss_dict = criterion(prob_filtered, thresh_filtered, prob_original, thresh_original)
     
-    # Test integrated loss
-    loss_fn = IntegratedKalmanLoss().to(device)
-    total_loss, loss_dict = loss_fn(
-        prob_filtered, thresh_filtered,
-        prob_original, thresh_original,
-        prob_gt, thresh_gt, gt_mask,
-        aux_outputs
-    )
-    
-    print("Loss function test:")
-    print(f"Total Kalman loss: {total_loss.item():.4f}")
+    print("Kalman Loss Test:")
+    print(f"Total loss: {loss.item():.4f}")
     for key, value in loss_dict.items():
         print(f"  {key}: {value.item():.4f}")
-    
-    print("\nLoss function test completed successfully!")

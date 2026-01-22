@@ -40,7 +40,7 @@ class DBHead_Kalman(nn.Module):
         
         # Integrated Kalman Filter Module
         if self.enable_kalman:
-            self.kalman_filter = IntegratedKalmanFilterModule(enable_all_modules=True)
+            self.kalman_filter = IntegratedKalmanFilterModule()
         
     def forward(self, x):
         """

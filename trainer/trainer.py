@@ -37,18 +37,16 @@ class Trainer(BaseTrainer):
             self.use_kalman_loss = True
             kalman_config = self.config['kalman_loss']
             self.kalman_criterion = IntegratedKalmanLoss(
-                lambda_edge=kalman_config.get('lambda_edge', 0.5),
-                lambda_recall=kalman_config.get('lambda_recall', 0.8),
-                lambda_consist=kalman_config.get('lambda_consist', 0.3),
-                lambda_direction=kalman_config.get('lambda_direction', 0.2),
-                lambda_uncertainty=kalman_config.get('lambda_uncertainty', 0.1)
+                lambda_smooth=kalman_config.get('lambda_smooth', 0.3),
+                lambda_fidelity=kalman_config.get('lambda_fidelity', 0.5),
+                lambda_edge=kalman_config.get('lambda_edge', 0.4),
+                lambda_consistency=kalman_config.get('lambda_consistency', 0.2)
             ).to(self.device)
-            self.logger_info('Kalman Filter enabled with loss weights: edge={}, recall={}, consist={}, direction={}, uncertainty={}'.format(
-                kalman_config.get('lambda_edge', 0.5),
-                kalman_config.get('lambda_recall', 0.8),
-                kalman_config.get('lambda_consist', 0.3),
-                kalman_config.get('lambda_direction', 0.2),
-                kalman_config.get('lambda_uncertainty', 0.1)
+            self.logger_info('Edge-Aware Kalman Filter enabled with loss weights: smooth={}, fidelity={}, edge={}, consistency={}'.format(
+                kalman_config.get('lambda_smooth', 0.3),
+                kalman_config.get('lambda_fidelity', 0.5),
+                kalman_config.get('lambda_edge', 0.4),
+                kalman_config.get('lambda_consistency', 0.2)
             ))
         
         if self.config['lr_scheduler']['type'] == 'WarmupPolyLR':
@@ -105,28 +103,18 @@ class Trainer(BaseTrainer):
             
             if self.use_kalman_loss and aux_outputs:
                 try:
-                    # Extract maps
+                    # Extract filtered maps from model output
                     prob_filtered = preds[:, 0:1, :, :]
                     thresh_filtered = preds[:, 1:2, :, :]
+                    
+                    # Get original maps from aux_outputs (before Kalman filtering)
                     prob_original = aux_outputs.get('prob_original', prob_filtered)
                     thresh_original = aux_outputs.get('thresh_original', thresh_filtered)
                     
-                    # Ground truth
-                    prob_gt = batch.get('shrink_map', prob_filtered)
-                    if len(prob_gt.shape) == 3:
-                        prob_gt = prob_gt.unsqueeze(1)
-                    thresh_gt = batch.get('threshold_map', thresh_filtered)
-                    if len(thresh_gt.shape) == 3:
-                        thresh_gt = thresh_gt.unsqueeze(1)
-                    gt_mask = batch.get('shrink_mask', torch.ones_like(prob_gt))
-                    if len(gt_mask.shape) == 3:
-                        gt_mask = gt_mask.unsqueeze(1)
-                    
-                    # Compute Kalman loss
+                    # Compute Kalman loss (simplified interface)
                     kalman_loss, kalman_loss_dict = self.kalman_criterion(
                         prob_filtered, thresh_filtered,
                         prob_original, thresh_original,
-                        prob_gt, thresh_gt, gt_mask,
                         aux_outputs
                     )
                 except Exception as e:

@@ -40,11 +40,10 @@ loss:
   ohem_ratio: 3
 
 kalman_loss:
-  lambda_edge: 1.0          # 边缘保持 (提高到1.0，防止过度平滑)
-  lambda_recall: 0.8        # 召回增强（最重要）
-  lambda_consist: 0.3       # 跨图一致性
-  lambda_direction: 0.2     # 方向一致性
-  lambda_uncertainty: 0.1   # 不确定性校准
+  lambda_smooth: 0.3        # 平滑性约束（在非边缘区域）
+  lambda_fidelity: 0.5      # 保真度约束（不过度偏离原图）
+  lambda_edge: 0.4          # 边缘保持约束（在边缘区域保持锐度）
+  lambda_consistency: 0.2   # 跨图一致性（prob和thresh的关系）
 
 optimizer:
   type: Adam
@@ -76,7 +75,7 @@ dataset:
           - ./datasets/train.txt
         img_mode: RGB
     loader:
-      batch_size: 1  # 降低到2，防止显存溢出
+      batch_size: 4  # 简化后的卡尔曼滤波，可以用更大的batch size
       shuffle: true
       pin_memory: true
       num_workers: 0
